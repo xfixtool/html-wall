@@ -1,0 +1,307 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Кровавый глаз — Wallpaper Engine</title>
+<style>
+html,body{margin:0;height:100%;background:#000;overflow:hidden}
+body{display:flex;align-items:center;justify-content:center}
+canvas{width:100vw;height:100vh;object-fit:cover;touch-action:none}
+</style>
+</head>
+<body>
+<canvas id="eye" width="1440" height="810" aria-label="Анимированный глаз из символов"></canvas>
+<script>
+const CW=6,CH=9,H=810,ASPECT=Math.max(1,Math.min(3.6,(innerWidth||16)/(innerHeight||9)));
+const W=Math.round(H*ASPECT/CW)*CW,COLS=W/CW,ROWS=H/CH,N=COLS*ROWS,CX=W/2,CY=H*.43,S=Math.min(W*.4,H*.36);
+const R_IRIS=.43,R_PUPIL=.16,LEVELS=24,VAR=8,TAU=Math.PI*2;
+const SYMBOLS=".'`,:;-~_^\"!|/\\()[]{}<>+=*?ivczsxtrnuJLCYTIl1j7foaeSZ2354VXAUhkbdpqwm0OQG689EFHKPDNRMW#%&$@";
+const cv=document.getElementById('eye');cv.width=W;cv.height=H;
+const ctx=cv.getContext('2d'),out=ctx.createImageData(W,H);
+
+const clamp=(v,a=0,b=1)=>v<a?a:v>b?b:v;
+const sm=(a,b,x)=>{const t=clamp((x-a)/(b-a));return t*t*(3-2*t)};
+const gauss=x=>Math.exp(-x*x);
+const rand=(a,b)=>a+Math.random()*(b-a);
+const NOISE=new Float32Array(65536).map(()=>Math.random());
+function noise(x,y){
+  const xi=Math.floor(x),yi=Math.floor(y);let fx=x-xi,fy=y-yi;
+  fx*=fx*(3-2*fx);fy*=fy*(3-2*fy);
+  const x0=xi&255,x1=(xi+1)&255,y0=(yi&255)<<8,y1=((yi+1)&255)<<8;
+  const a=NOISE[y0+x0]+(NOISE[y0+x1]-NOISE[y0+x0])*fx,b=NOISE[y1+x0]+(NOISE[y1+x1]-NOISE[y1+x0])*fx;
+  return a+(b-a)*fy;
+}
+
+// ---- атлас символов, отсортированный по плотности
+function glyph(ch){
+  const c=document.createElement('canvas');c.width=CW;c.height=CH;
+  const g=c.getContext('2d',{willReadFrequently:true});
+  g.fillStyle='#000';g.fillRect(0,0,CW,CH);g.fillStyle='#fff';
+  g.font='bold 10px "Courier New",monospace';g.textAlign='center';g.textBaseline='middle';
+  g.fillText(ch,CW/2,CH/2);
+  const d=g.getImageData(0,0,CW,CH).data,m=new Uint8Array(CW*CH);
+  for(let i=0;i<m.length;i++)m[i]=d[i*4];
+  return m;
+}
+const sorted=[...SYMBOLS].map(glyph).map(m=>[m.reduce((a,b)=>a+b,0),m]).sort((a,b)=>a[0]-b[0]).map(p=>p[1]);
+const atlas=[];
+for(let l=0;l<LEVELS;l++)for(let v=0;v<VAR;v++){
+  if(!l){atlas.push(new Uint8Array(CW*CH));continue}
+  const p=Math.floor((l-1)/(LEVELS-2)*(sorted.length-1))+Math.floor(rand(-5,6));
+  atlas.push(sorted[clamp(p,0,sorted.length-1)]);
+}
+const STROKE=atlas.length;[..."-/|\\"].forEach(c=>atlas.push(glyph(c)));
+
+// ---- состояние ячеек
+const phase=new Float32Array(N).map(Math.random),rate=new Float32Array(N).map(()=>.4+Math.random()**3*7);
+const glow=new Float32Array(N),grain=new Float32Array(N),pores=new Float32Array(N);
+const idx=new Int16Array(N),ink=new Float32Array(N*3),back=new Float32Array(N*3),lum=new Float32Array(N);
+for(let i=0;i<N;i++){
+  const X=((i%COLS)*CW+CW/2-CX)/S,Y=(Math.floor(i/COLS)*CH+CH/2-CY)/S;
+  grain[i]=noise(X*38,Y*38);pores[i]=noise(X*9+40,Y*9+7);
+}
+
+// ---- сосуды
+const VN=256,veins=new Float32Array(VN*VN);
+function grow(x,y,a,len,str){
+  for(let i=0;i<len;i++){
+    a+=rand(-.45,.45);x+=Math.cos(a)*.012;y+=Math.sin(a)*.012;
+    const ix=Math.floor((x+1.5)/3*VN),iy=Math.floor((y+1.5)/3*VN);
+    if(ix>=0&&ix<VN&&iy>=0&&iy<VN)veins[iy*VN+ix]=Math.max(veins[iy*VN+ix],str*(1-i/len*.6));
+    if(Math.random()<.06&&str>.4)grow(x,y,a+(Math.random()<.5?-.8:.8),len>>1,str*.7);
+  }
+}
+for(let i=0;i<30;i++){
+  const x=(Math.random()<.5?-1:1)*rand(.85,1.05),y=rand(-.38,.35);
+  grow(x,y,Math.atan2(-y,-x),Math.floor(rand(25,55)),rand(.6,1));
+}
+
+// ---- движение
+let gx=0,gy=0,sx=0,sy=0,tx=0,ty=0,moveT=1,moveD=1,hold=.6,step=0;
+let blinkT=-1,nextBlink=2.8,pupilK=1,touch=null,idle=9,wide=0,wideT=9;
+const SCRIPT=[[-.23,.01],[.23,-.01],[.02,0],[-.18,-.04],[.2,.035],[0,0]];
+const parts=Array.from({length:140},()=>spawn({},true));
+function spawn(p,first){
+  const a=Math.random()*TAU,r=1+Math.random()**1.5*.55;
+  p.x=Math.cos(a)*r;p.y=Math.sin(a)*r*.85;
+  p.vx=-Math.sin(a)*.025+p.x*.02+rand(-.02,.02);p.vy=Math.cos(a)*.025+p.y*.02+rand(-.02,.02);
+  p.max=rand(2,7);p.life=p.max*(first?Math.random():1);return p;
+}
+function update(t,dt){
+  moveT+=dt/moveD;
+  if(moveT>=1&&(hold-=dt)<=0){
+    sx=tx;sy=ty;[tx,ty]=SCRIPT[step++%SCRIPT.length];
+    moveT=0;moveD=rand(.45,.9);hold=rand(.5,1.5);
+  }
+  let k=Math.min(moveT,1);k=k*k*k*(k*(k*6-15)+10);
+  let nx=sx+(tx-sx)*k,ny=sy+(ty-sy)*k;
+  idle+=dt;
+  if(touch&&idle<4){const e=Math.min(1,dt*9);nx=gx+(touch[0]-gx)*e;ny=gy+(touch[1]-gy)*e;sx=tx=nx;sy=ty=ny;moveT=1;hold=.2}
+  gx=nx;gy=ny;
+  wideT+=dt;                       // клик: моргнул, затем распахнулся и медленно успокоился
+  const goal=wideT>.2&&wideT<1.4?1:0;
+  wide+=(goal-wide)*Math.min(1,dt*(goal?10:2.5));
+  pupilK=1+.13*Math.sin(t*.9)+.06*Math.sin(t*2.3+1)+.75*wide;
+  if((nextBlink-=dt)<=0&&blinkT<0)blinkT=0;
+  if(blinkT>=0&&(blinkT+=dt)>.34){blinkT=-1;nextBlink=rand(2.5,5.5)}
+  for(const p of parts){p.x+=p.vx*dt;p.y+=p.vy*dt;if((p.life-=dt)<=0)spawn(p)}
+  const fade=Math.exp(-dt*4);for(let i=0;i<N;i++)glow[i]*=fade;
+  for(let i=0;i<dt*240;i++)glow[Math.floor(Math.random()*N)]=1;
+}
+const openness=()=>blinkT<0?1+.22*wide:blinkT<.11?1-sm(0,.11,blinkT):sm(.13,.34,blinkT);
+function lids(x,op){
+  const u=clamp(x,-1,1),base=.01-.07*u,arch=Math.max(0,1-u*u);
+  const top=base-.5*arch**.78*(1-.13*u)+gy*.5*arch,bot=base+.36*arch**.95*(1+.1*u),meet=base+.22*arch;
+  return [meet+(top-meet)*op,meet+(bot-meet)*(.35+.65*op)];
+}
+
+// ---- свет и цвет одной ячейки
+let r=0,g=0,b=0;
+function mix(R,G,B,a){r+=(R-r)*a;g+=(G-g)*a;b+=(B-b)*a}
+const STOPS=[0,.16,.36,.62,.84,1];
+const PAL=[[255,70,50],[190,14,20],[150,0,16],[112,0,14],[70,0,10],[24,0,4]];
+function shade(i,X,Y,t,top,bot){
+  const aX=Math.abs(X),arch=Math.max(0,1-X*X),gr=grain[i];
+  const inside=sm(-.012,.012,Y-top)*sm(-.012,.012,bot-Y)*sm(1.005,.985,aX)*sm(.004,.05,bot-top);
+  // кожа и бровь
+  let k=sm(1.35,.35,Math.hypot(X*.82,(Y+.02)*1.25))*(.62+.55*pores[i])*.2;
+  r=110*k;g=14*k;b=20*k;
+  k=1-.72*gauss((Y-(top-.13-.05*arch))/.035)*sm(1.1,.6,aX);r*=k;g*=k;b*=k;
+  k=gauss((Y-(top-.065))/.04)*arch;r+=85*k;g+=38*k;b+=28*k;
+  k=gauss((Y-(-.93+.16*X*X+.06*X))/.09)*sm(1.2,.5,aX);
+  if(k>.02)mix(90,10,16,k*sm(.4,.85,noise((X+Y*1.9)*42,Y*7))*.85);
+  if(inside>.001){
+    const skR=r,skG=g,skB=b;
+    // белок
+    const z=Math.sqrt(clamp(1-(X*.88)**2-(Y*1.05)**2));
+    k=(.16+.84*clamp(-.42*X-.5*Y+.78*z)**1.3)*(.88+.24*gr);
+    r=215*k;g=218*k;b=235*k;
+    const vx=clamp(Math.floor((X-gx*.8+1.5)/3*VN),0,VN-1),vy=clamp(Math.floor((Y-gy*.8+1.5)/3*VN),0,VN-1);
+    mix(150,14,22,veins[vy*VN+vx]*.85);mix(120,30,30,sm(.55,1,aX)*.55);
+    // радужка и зрачок
+    const icx=gx*1.25,icy=gy*1.1+.005,dx=(X-icx)/Math.cos(gx*1.5),dy=(Y-icy)/Math.cos(gy*1.5);
+    const d=Math.hypot(dx,dy),a=Math.atan2(dy,dx);
+    const pr=R_PUPIL*pupilK*(1+.022*Math.sin(a*5+1)+.012*Math.sin(a*11+t));
+    const irisM=sm(R_IRIS+.018,R_IRIS-.014,d);
+    k=1-.4*gauss((d-R_IRIS)/.045);r*=k;g*=k;b*=k;
+    if(irisM>.001){
+      const sr=r,sg=g,sb=b,q=clamp((d-pr)/Math.max(R_IRIS-pr,.01)),an=a/TAU+.5;
+      const wob=(noise(an*32%32,q*5+t*.5)-.5)*.035;
+      const f1=noise((an+wob)*256,q*3-t*.22),f2=noise((an-wob)*512,q*6+9);
+      const fib=clamp((f1*.65+f2*.35-.5)*2.4+.5);
+      let s=1;while(s<5&&q>STOPS[s])s++;
+      const m=(q-STOPS[s-1])/(STOPS[s]-STOPS[s-1]),p0=PAL[s-1],p1=PAL[s],li=.38+1.05*fib;
+      r=(p0[0]+(p1[0]-p0[0])*m)*li;g=(p0[1]+(p1[1]-p0[1])*m)*li;b=(p0[2]+(p1[2]-p0[2])*m)*li;
+      mix(255,120,100,sm(.72,.95,f2)*sm(.75,.1,q)*.85);
+      // цифровые «схемы»
+      const sect=an*48,sid=Math.floor(sect)&255,band=Math.floor(q*6),off=Math.abs(sect-Math.floor(sect)-.5),qf=q*6-band;
+      const h1=NOISE[(sid<<8)+band],h2=NOISE[(((sid+91)&255)<<8)+band+37];
+      const pulse=clamp(Math.sin(q*11-t*3.4+h1*14))**6;
+      if(((off<.17&&h1>.72)||(Math.abs(qf-.5)<.11&&h2>.76))&&q>.06&&q<.9)mix(255,40,40,.28+.72*pulse);
+      if(Math.abs(qf-.5)<.24&&off<.3&&h1>.72&&h2>.55&&q<.9)mix(255,150,140,.35+.65*pulse);
+      mix(235,40,35,gauss((q-.27-.07*(noise(an*64,t*.15)-.5))/.045)*.65);
+      k=(1-.78*sm(.82,1,q))*(.78+.55*clamp((dx*.6+dy*.8)/R_IRIS));r*=k;g*=k;b*=k;
+      r=sr+(r-sr)*irisM;g=sg+(g-sg)*irisM;b=sb+(b-sb)*irisM;
+    }
+    const pm=sm(pr+.014,pr-.012,d);
+    k=1-.985*pm;r*=k;g*=k;b*=k;
+    k=gauss((dx-.035)/.075)*gauss((dy-.07)/.045)*pm;r+=66*k;g+=6*k;b+=10*k;
+    // тень век
+    k=(.22+.78*sm(0,.2,Y-top))*(.55+.45*sm(0,.07,bot-Y));r*=k;g*=k;b*=k;
+    // блики
+    const hx=icx*.72-.125,hy=icy*.72-.12;
+    let win=sm(1.15,.55,Math.hypot((X-hx)/.082,(Y-hy)/.062));
+    if(Math.abs(X-hx-.004)<.008)win*=.25;
+    mix(255,244,238,clamp(win+.8*sm(1.2,.4,Math.hypot(X-hx-.235,Y-hy-.215)/.028)));
+    k=gauss((d-R_IRIS*.74)/.035)*gauss((a-1.15)/.6)*irisM;r+=95*k;g+=70*k;b+=62*k;
+    k=gauss((Y-(bot-.022))/.011)*(.4+.9*gr);r+=130*k;g+=100*k;b+=96*k;
+    r=skR+(r-skR)*inside;g=skG+(g-skG)*inside;b=skB+(b-skB)*inside;
+  }
+  // слёзный уголок и края век
+  mix(155,42,48,sm(1.25,.5,Math.hypot((X+.9)/.1,(Y-.075)/.062))*inside*(.6+.4*gr));
+  const span=sm(1.04,.95,aX);
+  k=1-.85*gauss((Y-top+.008)/.017)*span;r*=k;g*=k;b*=k;
+  mix(205,100,80,gauss((Y-bot-.018)/.014)*span*.85);
+  mix(170,70,52,gauss((Y-top+.036)/.013)*span*.7);
+}
+function setCell(i,t){
+  r=Math.min(255,r*1.08);g=Math.min(255,g*1.08);b=Math.min(255,b*1.08);
+  const l=Math.max(r,g,b)/255,variant=(i*5+Math.floor(t*rate[i]+phase[i]*17))%VAR;
+  lum[i]=l;
+  const level=l<.025?0:clamp(Math.floor(l**.62*(LEVELS-1)*(.88+.24*grain[i])),0,LEVELS-1);
+  idx[i]=level*VAR+variant;
+  const lift=Math.max(l,.02)**-.38*1.38,bk=.5+.36*l*l,f=l>.04?glow[i]:0,j=i*3;
+  ink[j]=r*lift*(1+f*.9)+70*f;ink[j+1]=g*lift*(1+f*.9)+45*f;ink[j+2]=b*lift*(1+f*.9)+35*f;
+  back[j]=r*bk+f*r*.3;back[j+1]=g*bk+f*g*.3;back[j+2]=b*bk+f*b*.3;
+}
+
+// ---- ресницы
+const lashes=[];
+for(const [up,n] of [[true,46],[false,28]])for(let i=0;i<n;i++)
+  lashes.push([-.9+1.83*i/(n-1)+rand(-.02,.02),rand(.6,1.25),rand(.7,1.3),up]);
+function drawLashes(t,op){
+  for(const [u,ln,curl,up] of lashes){
+    const y0=lids(u,op)[up?0:1],L=(up?.31:.14)*ln*(1-.35*Math.abs(u)**3),sg=up&&op>.35?-1:1;
+    const x1=u+u*L*.45,y1=y0+sg*L*.75,x2=u+u*L*.95+.05*curl*(u+.15)+Math.sin(t*1.7+u*5)*.004,y2=y0+sg*L*(up?.75:.9)*curl;
+    let px=u,py=y0;
+    for(let s=1;s<=18;s++){
+      const k=s/18,m=1-k,x=m*m*u+2*m*k*x1+k*k*x2,y=m*m*y0+2*m*k*y1+k*k*y2;
+      const ang=(Math.atan2(-(y-py),x-px)*180/Math.PI+360)%180,col=Math.floor((x*S+CX)/CW),row=Math.floor((y*S+CY)/CH);
+      px=x;py=y;
+      if(col<0||col>=COLS||row<0||row>=ROWS)continue;
+      const i=row*COLS+col,j=i*3,tip=1-k*.65,dim=1-.94*Math.min(1,tip*1.5);
+      idx[i]=STROKE+Math.floor((ang+22.5)/45)%4;
+      ink[j]=215-70*tip;ink[j+1]=128-80*tip;ink[j+2]=100-62*tip;
+      back[j]*=dim;back[j+1]*=dim;back[j+2]*=dim;
+    }
+  }
+}
+const PCOL=[[255,40,52],[255,128,24],[232,214,205]];
+function drawParticles(){
+  parts.forEach((p,n)=>{
+    const col=Math.floor((p.x*S+CX)/CW),row=Math.floor((p.y*S*1.25+CY)/CH);
+    if(col<0||col>=COLS||row<0||row>=ROWS)return;
+    const f=Math.sin(clamp(p.life/p.max)*Math.PI),c=PCOL[n%3],len=n%11?1:4+n%5;
+    for(let k=0;k<len&&col+k<COLS;k++){
+      const i=row*COLS+col+k,j=i*3;
+      if(lum[i]>.13)continue;
+      idx[i]=(7+(n+k)%15)*VAR+(n+k)%VAR;
+      ink[j]=c[0]*f;ink[j+1]=c[1]*f;ink[j+2]=c[2]*f;
+    }
+  });
+}
+
+// ---- кровь
+const drips=[-.62,-.4,-.27,-.1,.04,.19,.33,.5,.66].map(u=>({u,len:rand(.25,1.05),v:rand(.07,.17),age:rand(0,6),w:Math.random()<.35?3:2}));
+function drawBlood(t,op){
+  for(const d of drips){
+    const col0=Math.floor((d.u*S+CX)/CW),y0=lids(d.u,op)[1],run=Math.max(0,t+d.age),full=Math.min(d.len,run*d.v);
+    const first=Math.floor((y0*S+CY)/CH),lastRow=Math.floor(((y0+full)*S+CY)/CH);
+    for(let row=first;row<=lastRow&&row<ROWS;row++){
+      const head=row>lastRow-3,q=(row-first)/Math.max(1,lastRow-first);
+      const wave=Math.pow(Math.max(0,Math.sin(row*.35-t*3+d.u*9)),8);
+      for(let k=0;k<(head?d.w+1:d.w-(q>.5?1:0));k++){
+        const i=row*COLS+col0+k,j=i*3,R=head?235:105+45*q+90*wave;
+        idx[i]=(12+(i+Math.floor(t*2+k))%10)*VAR+i%VAR;
+        ink[j]=Math.min(255,R*1.25);ink[j+1]=head?45:6;ink[j+2]=head?50:14;
+        back[j]=R*.45;back[j+1]=0;back[j+2]=4;
+      }
+    }
+  }
+}
+
+// ---- сборка кадра
+function render(t){
+  const op=openness(),top=new Float32Array(COLS),bot=new Float32Array(COLS);
+  for(let c=0;c<COLS;c++)[top[c],bot[c]]=lids((c*CW+CW/2-CX)/S,op);
+  for(let i=0;i<N;i++){
+    const c=i%COLS,X=(c*CW+CW/2-CX)/S,Y=((i-c)/COLS*CH+CH/2-CY)/S;
+    if(Math.abs(Y)<1.12)shade(i,X,Y,t,top[c],bot[c]);else r=g=b=0;
+    setCell(i,t);
+  }
+  drawLashes(t,op);drawBlood(t,op);drawParticles();
+  const d=out.data;
+  for(let i=0;i<N;i++){
+    const m=atlas[idx[i]],j=i*3,col=i%COLS,x0=col*CW,y0=(i-col)/COLS*CH;
+    const br=back[j],bg=back[j+1],bb=back[j+2];
+    const dr=Math.max(0,Math.min(255,ink[j])-br)/255,dg=Math.max(0,Math.min(255,ink[j+1])-bg)/255,db=Math.max(0,Math.min(255,ink[j+2])-bb)/255;
+    for(let y=0;y<CH;y++){
+      let p=((y0+y)*W+x0)*4;
+      for(let x=0;x<CW;x++,p+=4){
+        const v=m[y*CW+x];
+        d[p]=br+dr*v;d[p+1]=bg+dg*v;d[p+2]=bb+db*v;d[p+3]=255;
+      }
+    }
+  }
+  ctx.putImageData(out,0,0);
+}
+const small=document.createElement('canvas');small.width=W/8;small.height=Math.round(H/8);
+const sctx=small.getContext('2d');
+function bloom(){
+  sctx.drawImage(cv,0,0,small.width,small.height);
+  ctx.globalCompositeOperation='lighter';ctx.globalAlpha=.4;
+  ctx.drawImage(small,0,0,W,H);
+  ctx.globalCompositeOperation='source-over';ctx.globalAlpha=1;
+}
+
+// ---- управление: глаз следит за курсором, клик — моргнуть и расшириться
+function look(e){
+  const k=Math.max(innerWidth/W,innerHeight/H);
+  const ex=innerWidth/2+(CX-W/2)*k,ey=innerHeight/2+(CY-H/2)*k;
+  touch=[clamp((e.clientX-ex)/(innerWidth*.4),-1,1)*.24,clamp((e.clientY-ey)/(innerHeight*.4),-1,1)*.08];
+  idle=0;
+}
+addEventListener('mousemove',look);
+addEventListener('mousedown',e=>{look(e);blinkT=0;wideT=0;for(let i=0;i<500;i++)glow[Math.random()*N|0]=1});
+
+let last=null,t=0;
+function loop(now){
+  const dt=last===null?.033:Math.min((now-last)/1000,.05);
+  if(last===null||now-last>=30){last=now;t+=dt;update(t,dt);render(t);bloom()}
+  requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
